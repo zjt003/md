@@ -10,7 +10,7 @@ import {
   MD_DIAGRAM_STATE_ATTR,
   resolveDiagramMessages,
 } from '../utils/asyncDiagramState'
-import { simpleHash } from '../utils/basicHelpers'
+import { escapeHtml, simpleHash } from '../utils/basicHelpers'
 import { blockScanLimit, findAtLineStart } from '../utils/scan'
 import { createSVGCache } from '../utils/svgCache'
 import { diagramCacheThemeSuffix, getMermaidThemeConfig } from './diagram-theme'
@@ -99,7 +99,8 @@ function renderMermaid(id: string, code: string, cacheKey: string, themeMode?: D
     if (el) {
       const detail = error instanceof Error ? error.message : String(error)
       const messages = getDiagramMessages()
-      el.innerHTML = `<div style="color: red; padding: 10px; border: 1px solid red;">${formatDiagramMessage(messages.mermaidError, detail)}</div>`
+      // Runs after sanitizing, and parse errors quote the diagram source verbatim.
+      el.innerHTML = `<div style="color: red; padding: 10px; border: 1px solid red;">${formatDiagramMessage(messages.mermaidError, escapeHtml(detail))}</div>`
       el.setAttribute(MD_DIAGRAM_STATE_ATTR, MD_DIAGRAM_STATE.error)
     }
   }
@@ -140,6 +141,14 @@ export function markedMermaid(options?: MermaidOptionsSource): MarkedExtension {
           const cached = svgCache.get(cacheKey)
           if (cached) {
             return `<!--mermaid-start--><div class="${className}">${cached}</div><!--mermaid-end-->`
+          }
+
+          // Without a DOM there is no hydration step to fill the placeholder (Node,
+          // CLI, agent tools), so the source itself goes into the output: a consumer
+          // can still render it, and a plain-text copy reads as code instead of
+          // "Loading Mermaid…".
+          if (typeof window === `undefined`) {
+            return `<!--mermaid-start--><pre class="mermaid" ${diagramStateAttr(MD_DIAGRAM_STATE.loading)}>${escapeHtml(code)}</pre><!--mermaid-end-->`
           }
 
           const id = `mermaid-${cacheKey}`

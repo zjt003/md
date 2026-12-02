@@ -25,11 +25,11 @@ export function markedToc(): MarkedExtension {
         name: `toc`,
         level: `block`,
         start(src) {
-          // Match [TOC] on its own line only
-          return findLineEquals(src, `[TOC]`, blockScanLimit(src))
+          // Match [TOC] on its own line only, in any letter case
+          return findLineEquals(src, `[TOC]`, blockScanLimit(src), true)
         },
         tokenizer(src) {
-          const match = /^\[TOC\]/.exec(src)
+          const match = /^\[TOC\](?=[\t ]*(?:\n|$))/i.exec(src)
           if (match) {
             return {
               type: `toc`,
@@ -59,7 +59,8 @@ export function markedToc(): MarkedExtension {
             lastDepth = depth
           })
 
-          for (let i = lastDepth; i > 1; i--) {
+          // The outermost list opens at minDepth (h1 is skipped), not at depth 1.
+          for (let i = lastDepth; i > minDepth; i--) {
             html += `</ul>`
           }
 

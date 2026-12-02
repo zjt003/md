@@ -6,6 +6,14 @@ function render(md: string): string {
   return renderMarkdown(md, initRenderer({})).html
 }
 
+function rawRender(md: string): string {
+  return initRenderer({}).renderMarkdownToHtml(md)
+}
+
+function countMatches(text: string, pattern: RegExp): number {
+  return text.match(pattern)?.length ?? 0
+}
+
 describe(`footnotes extension`, () => {
   it(`renders refs and definitions with bidirectional anchors`, () => {
     const html = render(`Text with a note[^1].\n\n[^1]: Footnote body`)
@@ -30,6 +38,17 @@ describe(`footnotes extension`, () => {
 
     expect(html).toContain(`[^missing]`)
     expect(html).not.toContain(`fnRef-missing`)
+  })
+
+  it.each([
+    [`one definition`, `Text[^1].\n\n[^1]: only`],
+    [`two definitions`, `A[^a] B[^b]\n\n[^a]: first\n[^b]: second`],
+    [`three definitions`, `A[^a] B[^b] C[^c]\n\n[^a]: first\n[^b]: second\n[^c]: third`],
+  ])(`closes the definitions paragraph with %s`, (_, markdown) => {
+    // Unsanitized output: DOMPurify would repair an unclosed <p> and hide the bug.
+    const html = rawRender(markdown)
+
+    expect(countMatches(html, /<p[\s>]/g)).toBe(countMatches(html, /<\/p>/g))
   })
 })
 
@@ -57,10 +76,40 @@ describe(`toc extension`, () => {
     expect(html).toContain(`toc-level-3`)
   })
 
+  it.each([
+    [`h2 only`, `[TOC]\n\n## A\n\n## B`],
+    [`ending on a nested level`, `[TOC]\n\n## A\n\n### A1\n\n## B\n\n### B1`],
+    [`starting below h2`, `[TOC]\n\n### A\n\n#### A1`],
+    [`skipping a level`, `[TOC]\n\n## A\n\n#### A1\n\n## B`],
+  ])(`emits balanced lists with %s`, (_, markdown) => {
+    // Unsanitized output: DOMPurify would drop a stray </ul> and hide the bug.
+    const html = rawRender(markdown)
+    const toc = html.slice(html.indexOf(`<nav`), html.indexOf(`</nav>`))
+
+    expect(countMatches(toc, /<ul[\s>]/g)).toBe(countMatches(toc, /<\/ul>/g))
+  })
+
   it(`renders nothing when the document has no subheadings`, () => {
     const html = render(`# Only Title\n\n[TOC]`)
 
     expect(html).not.toContain(`markdown-toc`)
+  })
+
+  it(`preserves a link or paragraph starting with the TOC label`, () => {
+    const html = render(`[TOC](#contents)\n\n[TOC] guide\n\n## Contents`)
+
+    expect(html).toContain(`href="#contents"`)
+    expect(html).toContain(`[TOC] guide`)
+    expect(html).not.toContain(`markdown-toc`)
+  })
+
+  it(`accepts trailing whitespace on a standalone marker`, () => {
+    expect(render(`[TOC] \t\n\n## Contents`)).toContain(`markdown-toc`)
+  })
+
+  it(`accepts a lowercase marker`, () => {
+    expect(render(`[toc]\n\n## Contents`)).toContain(`markdown-toc`)
+    expect(render(`[Toc]\n\n## Contents`)).toContain(`markdown-toc`)
   })
 })
 
@@ -235,6 +284,7 @@ describe(`slider extension`, () => {
     expect(html).toContain(`src="https://example.com/2.png"`)
     expect(html).toContain(`alt="alt1"`)
     expect(html).toContain(`overflow-x: scroll`)
+    expect(html).toContain(`data-ignore-width`)
   })
 })
 

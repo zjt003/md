@@ -12,7 +12,7 @@ export async function activateHandler(c: ActivateContext) {
 
   let body: { orderNo?: string }
   try {
-    body = await c.req.json()
+    body = await c.req.json<{ orderNo?: string }>()
   }
   catch {
     return c.json({ error: `invalid_body` }, 400)
@@ -36,7 +36,9 @@ export async function activateHandler(c: ActivateContext) {
   const remarkLogin = parseGithubLoginFromRemark(order.remark ?? ``)
   const currentLogin = user.login.toLowerCase()
 
-  if (remarkLogin && remarkLogin !== currentLogin)
+  // Webhook ignores orders with no GitHub login. Manual activation must too:
+  // an empty remark would let any signed-in user who knows the order number claim it.
+  if (!remarkLogin || remarkLogin !== currentLogin)
     return c.json({ error: `remark_mismatch` }, 403)
 
   const result = await activateProFromOrder(c.env, order, user.login)

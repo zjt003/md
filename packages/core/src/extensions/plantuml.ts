@@ -8,14 +8,17 @@ import {
   diagramStateAttr,
   isSvgMarkup,
   MD_DIAGRAM_STATE,
+  MD_DIAGRAM_STATE_ATTR,
   resolveDiagramMessages,
 } from '../utils/asyncDiagramState'
 import { simpleHash } from '../utils/basicHelpers'
 import { blockScanLimit, findAtLineStart } from '../utils/scan'
 import { createSVGCache } from '../utils/svgCache'
-import { diagramCacheThemeSuffix, injectPlantUmlTheme } from './diagram-theme'
+import { diagramCacheThemeSuffix, injectPlantUmlTheme, resolveDiagramThemeMode } from './diagram-theme'
 
 const svgCache = createSVGCache(50)
+
+const PLANTUML_ID_PREFIX = `plantuml-`
 
 /**
  * Node has no document to patch after the fetch. These promises resolve to the
@@ -24,9 +27,24 @@ const svgCache = createSVGCache(50)
  */
 const pendingInlines = new Map<string, Promise<string>>()
 
+/**
+ * Browser preview re-parses the whole article while a diagram is still loading.
+ * One fetch per cache key; a later pass writes the SVG into the current node.
+ */
+const pendingBrowserInlines = new Map<string, Promise<void>>()
+
+function plantUmlElementId(cacheKey: string): string {
+  return `${PLANTUML_ID_PREFIX}${cacheKey}`
+}
+
+/** Plain enough to come out of the sanitizer byte for byte, so it can be found again. */
+function pendingPlaceholder(id: string): string {
+  return `<div data-plantuml-pending="${id}"></div>`
+}
+
 /** Replace PlantUML placeholders with the SVG fetched for this render. */
 export async function inlinePendingPlantUml(html: string): Promise<string> {
-  const ids = [...html.matchAll(/<!--plantuml-start:([0-9a-z]+)-->/g)].map(match => match[1])
+  const ids = [...html.matchAll(/<div data-plantuml-pending="([0-9a-z]+)"><\/div>/g)].map(match => match[1])
   if (ids.length === 0)
     return html
 
@@ -41,8 +59,7 @@ export async function inlinePendingPlantUml(html: string): Promise<string> {
   let result = html
   for (const [id, svgHtml] of rendered) {
     pendingInlines.delete(id)
-    const marker = `<!--plantuml-start:${id}--><div data-plantuml-pending="${id}"></div><!--plantuml-end:${id}-->`
-    result = result.split(marker).join(svgHtml)
+    result = result.split(pendingPlaceholder(id)).join(svgHtml)
   }
   return result
 }
@@ -66,6 +83,11 @@ export interface PlantUMLOptions {
   getDiagramMessages?: () => DiagramMessages | undefined
   /** Diagram light/dark theme (same as Infographic) */
   getThemeMode?: () => DiagramThemeMode | undefined
+  /**
+   * When the active theme has no cached SVG, use the other theme's SVG
+   * instead of requesting the PlantUML server again.
+   */
+  reuseCachedSvg?: () => boolean
 }
 
 /** PlantUML 6-bit encoding per https://plantuml.com/text-encoding */
@@ -122,6 +144,15 @@ function encode64(data: string): string {
   return r
 }
 
+/** Spread of a large Uint8Array throws and the encoder then emits a huge URL. */
+function bytesToBinaryString(bytes: Uint8Array): string {
+  let result = ``
+  const stride = 0x8000
+  for (let i = 0; i < bytes.length; i += stride)
+    result += String.fromCharCode(...bytes.subarray(i, i + stride))
+  return result
+}
+
 /** Deflate compress per PlantUML spec (fflate, level 9). */
 function performDeflate(input: string): string {
   try {
@@ -129,7 +160,7 @@ function performDeflate(input: string): string {
 
     const compressed = deflateSync(inputBytes, { level: 9 })
 
-    return String.fromCharCode(...compressed)
+    return bytesToBinaryString(compressed)
   }
   catch (error) {
     console.warn(`Deflate compression failed:`, error)
@@ -147,12 +178,12 @@ function encodePlantUML(plantumlCode: string): string {
   catch (error) {
     console.warn(`PlantUML encoding failed, using fallback:`, error)
     const utf8Bytes = new TextEncoder().encode(plantumlCode)
-    const base64 = btoa(String.fromCharCode(...utf8Bytes))
+    const base64 = btoa(bytesToBinaryString(utf8Bytes))
     return `~1${base64.replace(/\+/g, `-`).replace(/\//g, `_`).replace(/=/g, ``)}`
   }
 }
 
-type ResolvedPlantUMLOptions = Required<Omit<PlantUMLOptions, 'getDiagramMessages' | 'getThemeMode'>> & Pick<PlantUMLOptions, 'getDiagramMessages' | 'getThemeMode'>
+type ResolvedPlantUMLOptions = Required<Omit<PlantUMLOptions, 'getDiagramMessages' | 'getThemeMode' | 'reuseCachedSvg'>> & Pick<PlantUMLOptions, 'getDiagramMessages' | 'getThemeMode' | 'reuseCachedSvg'>
 
 function generatePlantUMLUrl(code: string, options: Pick<ResolvedPlantUMLOptions, 'serverUrl' | 'format'>): string {
   const encoded = encodePlantUML(code)
@@ -184,6 +215,82 @@ function readPlantUmlCachedHtml(cacheKey: string, options: ResolvedPlantUMLOptio
   return cached
 }
 
+function readPlantUmlSvgForOtherTheme(code: string, themeMode?: DiagramThemeMode): string | null {
+  const other: DiagramThemeMode = resolveDiagramThemeMode(themeMode) === `dark` ? `light` : `dark`
+  const cached = svgCache.get(buildPlantUmlCacheKey(code, other))
+  return cached && isSvgMarkup(cached) ? cached : null
+}
+
+function rememberPlantUmlSvg(cacheKey: string, svgContent: string) {
+  if (isSvgMarkup(svgContent))
+    svgCache.set(cacheKey, svgContent)
+}
+
+function writePlantUmlElement(el: HTMLElement, svgContent: string) {
+  const isError = !isSvgMarkup(svgContent)
+  el.innerHTML = svgContent
+  el.setAttribute(MD_DIAGRAM_STATE_ATTR, isError ? MD_DIAGRAM_STATE.error : MD_DIAGRAM_STATE.ready)
+}
+
+function loadPlantUmlSvg(
+  code: string,
+  options: ResolvedPlantUMLOptions,
+  themeMode: DiagramThemeMode | undefined,
+  errorMessage: string,
+): Promise<string> {
+  const imageUrl = generatePlantUMLUrl(resolvePlantUmlCode(code, themeMode), options)
+  return fetchSvgContent(imageUrl, errorMessage)
+}
+
+/**
+ * After a preview DOM replace, write a finished SVG into the placeholder that
+ * the in-flight fetch could not see yet.
+ */
+export function hydratePendingPlantUmlDiagrams(root: ParentNode) {
+  root.querySelectorAll<HTMLElement>(`.plantuml-diagram`).forEach((el) => {
+    if (el.querySelector(`svg, img`))
+      return
+    if (el.getAttribute(MD_DIAGRAM_STATE_ATTR) === MD_DIAGRAM_STATE.error)
+      return
+    const id = el.id
+    if (!id?.startsWith(PLANTUML_ID_PREFIX))
+      return
+    const cached = svgCache.get(id.slice(PLANTUML_ID_PREFIX.length))
+    if (!cached)
+      return
+    writePlantUmlElement(el, cached)
+  })
+}
+
+function scheduleBrowserPlantUml(
+  cacheKey: string,
+  options: ResolvedPlantUMLOptions,
+  code: string,
+  themeMode: DiagramThemeMode | undefined,
+  errorMessage: string,
+) {
+  if (pendingBrowserInlines.has(cacheKey))
+    return
+
+  const task = loadPlantUmlSvg(code, options, themeMode, errorMessage)
+    .then((svgContent) => {
+      rememberPlantUmlSvg(cacheKey, svgContent)
+      if (typeof document === `undefined`)
+        return
+      const el = document.getElementById(plantUmlElementId(cacheKey))
+      if (el)
+        writePlantUmlElement(el, svgContent)
+    })
+    .catch((error: unknown) => {
+      console.warn(`Failed to inline PlantUML SVG:`, error)
+    })
+    .finally(() => {
+      pendingBrowserInlines.delete(cacheKey)
+    })
+
+  pendingBrowserInlines.set(cacheKey, task)
+}
+
 function renderPlantUMLDiagram(
   token: Pick<PlantUMLToken, 'text'>,
   options: ResolvedPlantUMLOptions,
@@ -192,42 +299,24 @@ function renderPlantUMLDiagram(
   const { text: code } = token
   const messages = resolveDiagramMessages(options.getDiagramMessages?.())
   const themeMode = options.getThemeMode?.()
-  const finalCode = resolvePlantUmlCode(code, themeMode)
-  const imageUrl = generatePlantUMLUrl(finalCode, options)
 
   if (options.inlineSvg && options.format === `svg`) {
     // Node, CLI, and agent tools have no document. Fetch the SVG and let the
     // caller inline it, instead of writing the source or touching `document`.
+    // Encode only when starting the fetch so a refresh during load skips deflate.
     if (typeof document === `undefined`) {
       let task = pendingInlines.get(cacheKey)
       if (!task) {
-        task = fetchSvgContent(imageUrl, messages.plantumlError).then((svgContent) => {
-          const isError = !isSvgMarkup(svgContent)
-          if (!isError)
-            svgCache.set(cacheKey, svgContent)
-          return wrapPlantUmlSvgHtml(svgContent, options, isError)
+        task = loadPlantUmlSvg(code, options, themeMode, messages.plantumlError).then((svgContent) => {
+          rememberPlantUmlSvg(cacheKey, svgContent)
+          return wrapPlantUmlSvgHtml(svgContent, options, !isSvgMarkup(svgContent))
         })
         pendingInlines.set(cacheKey, task)
       }
-      return `<!--plantuml-start:${cacheKey}--><div data-plantuml-pending="${cacheKey}"></div><!--plantuml-end:${cacheKey}-->`
+      return pendingPlaceholder(cacheKey)
     }
 
-    const placeholder = `plantuml-${cacheKey}`
-
-    fetchSvgContent(imageUrl, messages.plantumlError).then((svgContent) => {
-      if (typeof document === `undefined`)
-        return
-
-      const placeholderElement = document.querySelector(`[data-placeholder="${placeholder}"]`) as HTMLElement
-      if (placeholderElement) {
-        const isError = !isSvgMarkup(svgContent)
-        if (!isError)
-          svgCache.set(cacheKey, svgContent)
-        placeholderElement.outerHTML = wrapPlantUmlSvgHtml(svgContent, options, isError)
-      }
-    }).catch((error: unknown) => {
-      console.warn(`Failed to inline PlantUML SVG:`, error)
-    })
+    scheduleBrowserPlantUml(cacheKey, options, code, themeMode, messages.plantumlError)
 
     const containerStyles = options.styles.container
       ? Object.entries(options.styles.container)
@@ -235,11 +324,12 @@ function renderPlantUMLDiagram(
           .join(`; `)
       : ``
 
-    return `<div class="${options.className}" style="${containerStyles}" data-placeholder="${placeholder}" ${diagramStateAttr(MD_DIAGRAM_STATE.loading)}>
+    return `<div id="${plantUmlElementId(cacheKey)}" class="${options.className}" style="${containerStyles}" ${diagramStateAttr(MD_DIAGRAM_STATE.loading)}>
       <div style="color: #666; font-style: italic;">${messages.plantumlLoading}</div>
     </div>`
   }
 
+  const imageUrl = generatePlantUMLUrl(resolvePlantUmlCode(code, themeMode), options)
   return createPlantUMLHTML(imageUrl, options)
 }
 
@@ -298,6 +388,7 @@ export function markedPlantUML(options: PlantUMLOptions = {}): MarkedExtension {
     inlineSvg: options.inlineSvg || false,
     getDiagramMessages: options.getDiagramMessages,
     getThemeMode: options.getThemeMode,
+    reuseCachedSvg: options.reuseCachedSvg,
     styles: {
       container: {
         textAlign: `center`,
@@ -335,6 +426,12 @@ export function markedPlantUML(options: PlantUMLOptions = {}): MarkedExtension {
           const cached = readPlantUmlCachedHtml(cacheKey, resolvedOptions)
           if (cached)
             return cached
+
+          if (resolvedOptions.reuseCachedSvg?.()) {
+            const reused = readPlantUmlSvgForOtherTheme(token.text, themeMode)
+            if (reused)
+              return wrapPlantUmlSvgHtml(reused, resolvedOptions)
+          }
 
           return renderPlantUMLDiagram(token, resolvedOptions, cacheKey)
         }),
